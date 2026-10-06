@@ -26,3 +26,19 @@ export const db = new Pool({
         30_000
     )
 });
+
+export interface PoolDiagnostics {
+    totalCount: number;
+    idleCount: number;
+    waitingCount: number;
+    max: number;
+}
+
+export function getPoolDiagnostics(pool: Pool = db): PoolDiagnostics {
+    return {
+        totalCount: pool.totalCount,
+        idleCount: pool.idleCount,
+        waitingCount: pool.waitingCount,
+        max: (pool as any).options?.max ?? 10
+    };
+}

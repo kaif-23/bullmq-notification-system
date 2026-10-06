@@ -36,7 +36,20 @@ const allowedLabelValues: Record<MetricLabelKey, Set<string>> = {
         "unknown",
         "other"
     ]),
-    operation: new Set(["notification", "provider", "replay", "other"])
+    operation: new Set([
+        "notification",
+        "provider",
+        "replay",
+        "validation",
+        "pool_acquisition",
+        "notification_insert",
+        "idempotency_lookup",
+        "outbox_insert",
+        "transaction_commit",
+        "transaction_rollback",
+        "http_request",
+        "other"
+    ])
 };
 
 const counters = new Map<string, MetricValue>();

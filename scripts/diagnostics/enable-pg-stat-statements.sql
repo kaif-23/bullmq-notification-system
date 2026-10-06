@@ -1,0 +1,34 @@
+-- =============================================================================
+-- Enabling pg_stat_statements in PostgreSQL 16 (Docker Compose Setup)
+-- =============================================================================
+--
+-- Why it is required:
+--   pg_stat_statements hooks into the PostgreSQL query planner and executor.
+--   Because it needs to allocate shared memory at server startup, it MUST be
+--   loaded via `shared_preload_libraries`.
+--
+-- STEP 1: Add command to docker-compose.yml under the `postgres` service:
+--
+--   postgres:
+--     image: postgres:16.4-alpine
+--     command: [ "postgres", "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=all" ]
+--     environment:
+--       POSTGRES_DB: ${COMPOSE_DB_NAME:-notification_production}
+--       ...
+--
+-- STEP 2: Restart the postgres container:
+--   docker compose restart postgres
+--
+-- STEP 3: Create the extension in the database (run once as superuser):
+--   docker compose exec postgres psql -U notification_app -d notification_production -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
+--
+-- STEP 4: Verify it is active:
+--   docker compose exec postgres psql -U notification_app -d notification_production -c "SELECT query, calls, total_exec_time FROM pg_stat_statements LIMIT 5;"
+--
+-- Durability & Production Note:
+--   Enabling pg_stat_statements DOES NOT compromise transaction durability or WAL safety.
+--   It incurs an execution overhead of typically less than 1-2% while providing exact
+--   query execution times, cache hit ratios, and temp block disk spills.
+-- =============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;

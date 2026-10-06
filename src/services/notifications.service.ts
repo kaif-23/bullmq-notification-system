@@ -2,6 +2,30 @@ import { PoolClient } from "pg";
 import { db } from "../config/database.js";
 import type { Notification } from "../types/notification.types.js";
 import type { EmailNotificationRequest } from "../utils/notification-request.js";
+import { observeTiming } from "../utils/metrics.js";
+import { logInfo } from "../utils/logger.js";
+
+export interface OperationTimingBreakdown {
+    poolAcquisitionMs: number;
+    notificationInsertMs: number;
+    idempotencyLookupMs?: number;
+    outboxInsertMs?: number;
+    commitMs?: number;
+    rollbackMs?: number;
+    totalDatabaseMs: number;
+}
+
+export type CreateNotificationResult =
+    | { notification: Notification; created: true; timings: OperationTimingBreakdown }
+    | { notification: Notification; created: false; timings: OperationTimingBreakdown }
+    | { conflict: true; timings: OperationTimingBreakdown };
+
+// Configurable log sampling: default 1% in production, 100% if LOG_OPERATION_TIMINGS=true
+const shouldLogTimingSample = (): boolean => {
+    if (process.env.LOG_OPERATION_TIMINGS === "true") return true;
+    const sampleRate = Number(process.env.TIMING_LOG_SAMPLE_RATE ?? "0.01");
+    return Math.random() < sampleRate;
+};
 
 // ─── Create ───────────────────────────────────────────────────────────────────
 
@@ -10,16 +34,28 @@ export async function createNotificationWithOutbox(
     request: EmailNotificationRequest,
     requestFingerprint: string,
     requestId?: string
-): Promise<
-    | { notification: Notification; created: true }
-    | { notification: Notification; created: false }
-    | { conflict: true }
-> {
+): Promise<CreateNotificationResult> {
+    const totalStart = performance.now();
+
+    // 1. Connection Pool Acquisition
+    const poolStart = performance.now();
     const client = await db.connect();
+    const poolAcquisitionMs = performance.now() - poolStart;
+    observeTiming("db_operation_duration_ms", poolAcquisitionMs, {
+        operation: "pool_acquisition"
+    });
+
+    let notificationInsertMs = 0;
+    let idempotencyLookupMs: number | undefined;
+    let outboxInsertMs: number | undefined;
+    let commitMs: number | undefined;
+    let rollbackMs: number | undefined;
 
     try {
         await client.query("BEGIN");
 
+        // 2. Notification INSERT with ON CONFLICT
+        const insertStart = performance.now();
         const notificationResult = await client.query<Notification>(
             `
             INSERT INTO notifications
@@ -31,8 +67,14 @@ export async function createNotificationWithOutbox(
             `,
             [idempotencyKey, request.email, request.type, requestFingerprint]
         );
+        notificationInsertMs = performance.now() - insertStart;
+        observeTiming("db_operation_duration_ms", notificationInsertMs, {
+            operation: "notification_insert"
+        });
 
+        // 3. Conflict / Idempotency handling
         if (notificationResult.rows.length === 0) {
+            const lookupStart = performance.now();
             const existingResult = await client.query<Notification>(
                 `
                 SELECT *
@@ -57,8 +99,23 @@ export async function createNotificationWithOutbox(
                 existing.request_fingerprint !== requestFingerprint &&
                 !legacyRequestMatches
             ) {
+                const rollbackStart = performance.now();
                 await client.query("ROLLBACK");
-                return { conflict: true };
+                rollbackMs = performance.now() - rollbackStart;
+                observeTiming("db_operation_duration_ms", rollbackMs, {
+                    operation: "transaction_rollback"
+                });
+
+                const totalDatabaseMs = performance.now() - totalStart;
+                const timings: OperationTimingBreakdown = {
+                    poolAcquisitionMs,
+                    notificationInsertMs,
+                    idempotencyLookupMs: performance.now() - lookupStart,
+                    rollbackMs,
+                    totalDatabaseMs
+                };
+
+                return { conflict: true, timings };
             }
 
             if (legacyRequestMatches) {
@@ -72,16 +129,50 @@ export async function createNotificationWithOutbox(
                 );
             }
 
+            idempotencyLookupMs = performance.now() - lookupStart;
+            observeTiming("db_operation_duration_ms", idempotencyLookupMs, {
+                operation: "idempotency_lookup"
+            });
+
+            const commitStart = performance.now();
             await client.query("COMMIT");
+            commitMs = performance.now() - commitStart;
+            observeTiming("db_operation_duration_ms", commitMs, {
+                operation: "transaction_commit"
+            });
+
+            const totalDatabaseMs = performance.now() - totalStart;
+            const timings: OperationTimingBreakdown = {
+                poolAcquisitionMs,
+                notificationInsertMs,
+                idempotencyLookupMs,
+                commitMs,
+                totalDatabaseMs
+            };
+
+            if (shouldLogTimingSample()) {
+                logInfo("db_transaction_timing", {
+                    requestId,
+                    operation: "idempotent_reuse",
+                    poolAcquisitionMs: Number(poolAcquisitionMs.toFixed(2)),
+                    notificationInsertMs: Number(notificationInsertMs.toFixed(2)),
+                    idempotencyLookupMs: Number(idempotencyLookupMs.toFixed(2)),
+                    commitMs: Number(commitMs.toFixed(2)),
+                    totalDatabaseMs: Number(totalDatabaseMs.toFixed(2))
+                });
+            }
 
             return {
                 notification: existing,
-                created: false
+                created: false,
+                timings
             };
         }
 
         const notification = notificationResult.rows[0];
 
+        // 4. Outbox Event INSERT
+        const outboxStart = performance.now();
         await client.query(
             `
             INSERT INTO notification_outbox
@@ -101,15 +192,56 @@ export async function createNotificationWithOutbox(
                 })
             ]
         );
+        outboxInsertMs = performance.now() - outboxStart;
+        observeTiming("db_operation_duration_ms", outboxInsertMs, {
+            operation: "outbox_insert"
+        });
 
+        // 5. Transaction COMMIT (WAL sync flush)
+        const commitStart = performance.now();
         await client.query("COMMIT");
+        commitMs = performance.now() - commitStart;
+        observeTiming("db_operation_duration_ms", commitMs, {
+            operation: "transaction_commit"
+        });
+
+        const totalDatabaseMs = performance.now() - totalStart;
+        const timings: OperationTimingBreakdown = {
+            poolAcquisitionMs,
+            notificationInsertMs,
+            outboxInsertMs,
+            commitMs,
+            totalDatabaseMs
+        };
+
+        if (shouldLogTimingSample()) {
+            logInfo("db_transaction_timing", {
+                requestId,
+                operation: "notification_created",
+                poolAcquisitionMs: Number(poolAcquisitionMs.toFixed(2)),
+                notificationInsertMs: Number(notificationInsertMs.toFixed(2)),
+                outboxInsertMs: Number(outboxInsertMs.toFixed(2)),
+                commitMs: Number(commitMs.toFixed(2)),
+                totalDatabaseMs: Number(totalDatabaseMs.toFixed(2))
+            });
+        }
 
         return {
             notification,
-            created: true
+            created: true,
+            timings
         };
     } catch (error) {
-        await client.query("ROLLBACK");
+        const rollbackStart = performance.now();
+        try {
+            await client.query("ROLLBACK");
+            rollbackMs = performance.now() - rollbackStart;
+            observeTiming("db_operation_duration_ms", rollbackMs, {
+                operation: "transaction_rollback"
+            });
+        } catch {
+            // Ignore secondary rollback failure
+        }
         throw error;
     } finally {
         client.release();
@@ -188,8 +320,8 @@ export async function markNotificationSent(
         UPDATE notifications
         SET status = 'sent',
             updated_at = NOW()
-                WHERE id = $1
-                    AND status = 'processing'
+        WHERE id = $1
+          AND status = 'processing'
         `,
         [notificationId]
     );
@@ -203,8 +335,8 @@ export async function markNotificationFailed(
         UPDATE notifications
         SET status = 'failed',
             updated_at = NOW()
-                WHERE id = $1
-                    AND status = 'processing'
+        WHERE id = $1
+          AND status = 'processing'
         `,
         [notificationId]
     );

@@ -17,7 +17,8 @@
     "postbuild": "node scripts/copy-migrations.mjs",
     "test": "vitest run --no-file-parallelism --maxWorkers=1",
     "test:watch": "vitest --no-file-parallelism --maxWorkers=1",
-    "test:integration": "vitest run tests/integration --no-file-parallelism --maxWorkers=1"
+    "test:integration": "vitest run tests/integration --no-file-parallelism --maxWorkers=1",
+    "load:test:notifications": "tsx scripts/load-test-notifications.ts"
   },
   "keywords": [],
   "author": "",
@@ -35,6 +36,7 @@
     "@types/node": "^22.20.2",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.2.1",
+    "autocannon": "^8.0.0",
     "supertest": "^7.2.2",
     "tsx": "^4.23.13",
     "typescript": "^7.0.2",
