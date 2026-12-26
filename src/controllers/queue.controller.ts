@@ -2,7 +2,10 @@ import { Request, Response } from "express";
 import { emailQueue } from "../queues/email.queue.js";
 import { db, getPoolDiagnostics } from "../config/database.js";
 import { getMetricsSnapshot, setGauge } from "../utils/metrics.js";
-
+import {
+    registry, queueWaiting, queueActive, queueFailed,
+    outboxPending, outboxPublishing
+} from "../utils/prometheus.js";
 export const getQueueStats = async (req: Request, res: Response) => {
     const counts = await emailQueue.getJobCounts(
         "waiting",
@@ -130,4 +133,33 @@ export const getDbDiagnostics = async (req: Request, res: Response) => {
         pool,
         sessions: sessions.rows
     });
+};
+
+
+export const getPrometheusMetrics = async (
+    req: Request,
+    res: Response
+) => {
+    const counts = await emailQueue.getJobCounts(
+        "waiting", "active", "failed"
+    );
+
+    const outbox = await db.query<{ status: string; count: number }>(
+        `SELECT status, COUNT(*)::int AS count
+         FROM notification_outbox
+         GROUP BY status`
+    );
+
+    const outboxByStatus = new Map(
+        outbox.rows.map((row) => [row.status, row.count])
+    );
+
+    queueWaiting.set(counts.waiting ?? 0);
+    queueActive.set(counts.active ?? 0);
+    queueFailed.set(counts.failed ?? 0);
+    outboxPending.set(outboxByStatus.get("pending") ?? 0);
+    outboxPublishing.set(outboxByStatus.get("publishing") ?? 0);
+
+    res.set("Content-Type", registry.contentType);
+    res.end(await registry.metrics());
 };
